@@ -57,10 +57,12 @@ class ConnectMeshApiError(HomeAssistantError):
     """Raised when the Connect Mesh cloud API returns an error."""
 
 
-def _raise_for_status(response: aiohttp.ClientResponse, action: str, body: str = "") -> None:
+def _raise_for_status(
+    response: aiohttp.ClientResponse, action: str, body: str = "", log_level: int = logging.ERROR
+) -> None:
     """Log and raise if the API did not answer with 200."""
     if response.status != 200:
-        _LOGGER.error(f"Failed to {action}. Status code: {response.status}{body}")
+        _LOGGER.log(log_level, f"Failed to {action}. Status code: {response.status}{body}")
         raise ConnectMeshApiError(f"Failed to {action} (HTTP {response.status})")
 
 
@@ -80,7 +82,18 @@ class ConnectMeshAPI:
             "Authorization": f"Bearer {self.api_token}"
         }
         async with self.session.get(f"{self.base_url}/devices/{unique_id}/status", headers=headers) as response:
-            _raise_for_status(response, "get device status")
+            # Polled every 30s and often answers 408; the caller logs transitions.
+            _raise_for_status(response, "get device status", log_level=logging.DEBUG)
+            return await response.json()
+
+    async def get_gateways(self) -> list[dict]:
+        """Get all gateways of the account including their connection state."""
+        headers = {
+            "accept": "application/json",
+            "Authorization": f"Bearer {self.api_token}"
+        }
+        async with self.session.get(f"{self.base_url}/gateways", headers=headers) as response:
+            _raise_for_status(response, "get gateways", log_level=logging.DEBUG)
             return await response.json()
 
     async def set_power(self, unique_id: str, power: bool):

@@ -48,19 +48,58 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     api_client = hass.data[DOMAIN][entry.entry_id]["api_client"]
     devices = hass.data[DOMAIN][entry.entry_id]["devices"]
     
+    network_id = entry.data.get("network_id")
+    failing: set[str] = set()
+    gateway_errors = 0
+
+    async def async_check_gateway() -> None:
+        """Raise UpdateFailed if the cloud or the gateway is really down.
+
+        A single failed request is tolerated, the API answers 502 sporadically.
+        """
+        nonlocal gateway_errors
+        try:
+            gateways = await api_client.get_gateways()
+        except (HomeAssistantError, aiohttp.ClientError, asyncio.TimeoutError) as err:
+            gateway_errors += 1
+            if gateway_errors >= 2:
+                raise UpdateFailed(f"Connect Mesh cloud unreachable: {err}") from err
+            _LOGGER.debug("Gateway check failed once, tolerating: %s", err)
+            return
+        gateway_errors = 0
+        relevant = [
+            gw for gw in gateways or []
+            if network_id is None or gw.get("networkId") == network_id
+        ]
+        if not any(gw.get("connected") for gw in relevant):
+            raise UpdateFailed("Connect Mesh gateway is not connected to the cloud")
+
     async def async_update_data():
-        """Fetch data from API."""
+        """Fetch data from API.
+
+        Availability is derived from the gateway connection state. The status
+        endpoint can time out (HTTP 408) while control commands still work, so
+        a failed status poll keeps the last known state instead.
+        """
+        await async_check_gateway()
+        previous = coordinator.data or {}
         data = {}
-        last_error = None
         for device in devices:
+            unique_id = device["uniqueId"]
             try:
-                data[device["uniqueId"]] = await api_client.get_device_status(device["uniqueId"])
+                data[unique_id] = await api_client.get_device_status(unique_id)
             except (HomeAssistantError, aiohttp.ClientError, asyncio.TimeoutError) as err:
-                # Mark only this device as unavailable; others may still respond.
-                data[device["uniqueId"]] = None
-                last_error = err
-        if devices and last_error is not None and all(v is None for v in data.values()):
-            raise UpdateFailed(f"Connect Mesh API unreachable: {last_error}")
+                data[unique_id] = previous.get(unique_id)
+                if unique_id not in failing:
+                    failing.add(unique_id)
+                    _LOGGER.warning(
+                        "Status of %s could not be fetched (%s); keeping last known state",
+                        device["name"], err,
+                    )
+                continue
+            if unique_id in failing:
+                failing.discard(unique_id)
+                _LOGGER.info("Status of %s can be fetched again", device["name"])
         return data
 
     coordinator = DataUpdateCoordinator(
@@ -112,15 +151,6 @@ class ConnectMeshLight(CoordinatorEntity, LightEntity):
         if not self._pending_update:
             self._update_attributes()
         self.async_write_ha_state()
-
-    @property
-    def available(self) -> bool:
-        """Return False if the last poll failed for this device."""
-        return (
-            super().available
-            and self.coordinator.data is not None
-            and self.coordinator.data.get(self._attr_unique_id) is not None
-        )
 
     @property
     def is_on(self) -> bool | None:
